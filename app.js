@@ -10,14 +10,16 @@ const $=s=>document.querySelector(s);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=v=>parseFloat(v)||0;
 
-/* storage: IndexedDB */
-let db,games=[];
+/* storage: IndexedDB (v2 adds folders; v1 games are kept) */
+let db,games=[],folders=[];
 const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
-async function openDB(){const r=indexedDB.open('fanlog',1);r.onupgradeneeded=()=>r.result.createObjectStore('games',{keyPath:'key'});db=await req(r)}
-const store=m=>db.transaction('games',m).objectStore('games');
-async function load(){games=(await req(store('readonly').getAll())).sort((a,b)=>b.date.localeCompare(a.date))}
+async function openDB(){const r=indexedDB.open('fanlog',2);r.onupgradeneeded=()=>{const d=r.result;if(!d.objectStoreNames.contains('games'))d.createObjectStore('games',{keyPath:'key'});if(!d.objectStoreNames.contains('folders'))d.createObjectStore('folders',{keyPath:'id'})};db=await req(r)}
+const store=(m,s='games')=>db.transaction(s,m).objectStore(s);
+async function load(){games=(await req(store('readonly').getAll())).sort((a,b)=>b.date.localeCompare(a.date));folders=await req(store('readonly','folders').getAll())}
 async function put(g){await req(store('readwrite').put(g));await load()}
 async function del(k){await req(store('readwrite').delete(k));await load()}
+async function putFolder(f){await req(store('readwrite','folders').put(f));await load()}
+async function delFolder(id){await req(store('readwrite','folders').delete(id));for(const g of games.filter(g=>g.folders?.includes(id))){g.folders=g.folders.filter(x=>x!==id);await req(store('readwrite').put(g))}await load()}
 const prefs={get:()=>{try{return JSON.parse(localStorage.getItem('prefs'))||{}}catch{return{}}},set:p=>{try{localStorage.setItem('prefs',JSON.stringify(p))}catch{}}};
 
 async function api(l,path){const r=await fetch(API+LEAGUES[l][1]+path);if(!r.ok)throw new Error('Score feed returned '+r.status);return r.json()}
@@ -34,7 +36,7 @@ function parseEvent(l,ev,session){
   g.results=(comp.competitors||[]).slice().sort((a,b)=>a.order-b.order).map(x=>({pos:x.order,name:x.athlete?.displayName}));
  }else{
   const v=comp.venue||ev.venue||{};g.venue=v.fullName||'';g.city=v.address?.city||'';
-  const side=h=>{const c=comp.competitors.find(x=>x.homeAway===h);return{id:c.team.id,name:c.team.displayName,abbr:c.team.abbreviation,score:c.score??'',winner:!!c.winner}};
+  const side=h=>{const c=comp.competitors.find(x=>x.homeAway===h);return{id:c.team.id,name:c.team.displayName,abbr:c.team.abbreviation,logo:c.team.logo||c.team.logos?.[0]?.href||'',color:c.team.color||'',score:c.score??'',winner:!!c.winner}};
   g.home=side('home');g.away=side('away');
  }
  return g;
@@ -82,68 +84,93 @@ async function refresh(g){
   const s=await api(g.league,'/summary?event='+g.id);
   const comp=s.header.competitions[0],st=comp.status.type;
   g.done=!!st.completed;g.status=st.shortDetail||st.detail||g.status;
-  for(const c of comp.competitors){const t=g[c.homeAway];t.score=c.score??t.score;t.winner=!!c.winner}
+  for(const c of comp.competitors){const t=g[c.homeAway];t.score=c.score??t.score;t.winner=!!c.winner;t.logo=c.team?.logos?.[0]?.href||c.team?.logo||t.logo||'';t.color=c.team?.color||t.color||''}
   parseSummary(g,s);
  }
- g.fetched=!!g.done;
- await put(g);
+ g.fetched=!!g.done;g.v=2;
+ const cur=games.find(x=>x.key===g.key); /* keep edits made while loading */
+ if(cur){for(const f of ['mode','rating','note','folders'])if(cur[f]!==undefined)g[f]=cur[f];await put(g)}
 }
 async function syncPending(){
  let changed=false;
- for(const g of games.filter(g=>!g.fetched)){try{await refresh(g);changed=true}catch(e){console.warn(e)}}
- if(changed&&(view==='games'||view==='stats'))render();
+ for(const g of games.filter(g=>!g.fetched||g.v!==2)){try{await refresh(g);changed=true}catch(e){console.warn(e)}}
+ if(changed&&view!=='find')render();
 }
 
-/* ---------- views ---------- */
-let view='add',found=[],openKey=null;
-const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
-let pick={league:prefs.get().league||'nba',date:today(),mode:'tv',msg:''};
-const line=g=>g.league==='f1'?`<b>${esc(g.title)}</b>${g.done&&g.results?.[0]?`<div>🏁 ${esc(g.results[0].name)}</div>`:''}`
- :`<div class="row"><span>${esc(g.away.name)}</span><b>${g.done?esc(g.away.score):''}</b></div><div class="row"><span>${esc(g.home.name)}</span><b>${g.done?esc(g.home.score):''}</b></div>`;
-const meta=g=>`${esc(LEAGUES[g.league][0])} · ${new Date(g.date).toLocaleDateString()} · ${esc(g.status)}`;
+/* ---------- UI ---------- */
+let view='find',found=[],loading=false,error='',openKey=null,folderId=null,sheetKey=null,filter='all',query='',seq=0,lastScreen='';
+const iso=d=>new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10);
+let pick={league:prefs.get().league||'nba',date:iso(new Date())};
+if(!LEAGUES[pick.league])pick.league='nba';
+const logged=k=>games.find(g=>g.key===k);
+const buzz=()=>navigator.vibrate?.(12);
+const hex=c=>/^[0-9a-f]{6}$/i.test(c||'')?'#'+c:'#39405c';
+const logo=t=>/^https:/.test(t.logo||'')?`<img class="logo" src="${esc(t.logo)}" alt="" loading="lazy">`:`<span class="logo">${esc(t.abbr)}</span>`;
+const empty=(i,t)=>`<div class="empty"><b>${i}</b>${t}</div>`;
 
-function vAdd(){
- return `<h1>Log a game</h1>
- <select id="lg">${Object.entries(LEAGUES).map(([k,v])=>`<option value="${k}" ${k===pick.league?'selected':''}>${v[0]}</option>`).join('')}</select>
- ${pick.league==='f1'?`<input id="yr" type="number" value="${pick.date.slice(0,4)}" min="1990" max="2100">`:`<input id="dt" type="date" value="${pick.date}">`}
- <select id="md"><option value="tv" ${pick.mode==='tv'?'selected':''}>📺 Watched live on TV</option><option value="live" ${pick.mode==='live'?'selected':''}>🏟️ Attended in person</option></select>
- <button class="p" data-a="search" style="width:100%">Find games</button>
- ${pick.league==='f1'?'':'<p class="mut">US leagues are listed by US date. Tap a game to log it.</p>'}
- <p class="mut">${esc(pick.msg)}</p>
- ${found.map((g,i)=>`<div class="card" data-a="log" data-i="${i}"><div class="mut">${meta(g)}</div>${line(g)}${games.some(x=>x.key===g.key)?'<div class="mut">✅ Logged</div>':''}</div>`).join('')}`;
+function card(g,act){
+ const mine=logged(g.key),m=mine||g;
+ const when=new Date(g.date).toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'});
+ const top=`<div class="top"><span>${esc(LEAGUES[g.league][0])} · ${when} · ${esc(g.status)}${mine?.rating?' · '+'★'.repeat(mine.rating):''}</span><button class="pill ${mine?'on':''}" data-a="toggle" data-k="${esc(g.key)}">${mine?(m.mode==='live'?'🏟️':'📺')+' Logged ✓':'+ Log'}</button></div>`;
+ const body=g.league==='f1'?`<b style="font-size:18px">🏎️ ${esc(g.title)}</b>${g.done&&g.results?.[0]?`<div class="mut">Winner: ${esc(g.results[0].name)}</div>`:''}`
+  :`<div class="match"><div class="team">${logo(g.away)}${esc(g.away.name)}</div><div class="score">${g.done?esc(g.away.score)+'<i>–</i>'+esc(g.home.score):'<i>vs</i>'}</div><div class="team">${logo(g.home)}${esc(g.home.name)}</div></div>`;
+ return `<div class="game" style="--a:${hex(g.away?.color)};--h:${hex(g.home?.color)}" data-a="${act}" data-k="${esc(g.key)}">${top}${body}</div>`;
+}
+function vFind(){
+ const sel=new Date(pick.date+'T12:00');
+ const days=[...Array(15)].map((_,i)=>{const d=new Date(sel);d.setDate(d.getDate()+i-7);return d});
+ return `<h1>Find games</h1>
+ <div class="strip" id="leagues">${Object.entries(LEAGUES).map(([k,v])=>`<button class="chip ${k===pick.league?'on':''}" data-a="league" data-v="${k}">${v[0]}</button>`).join('')}</div>
+ ${pick.league==='f1'?`<input id="yr" type="number" value="${pick.date.slice(0,4)}" min="1990" max="2100">`
+ :`<div class="strip" id="days">${days.map(d=>`<button class="day ${iso(d)===pick.date?'on':''}" data-a="day" data-v="${iso(d)}">${d.toLocaleDateString('en',{weekday:'short'})}<b>${d.getDate()}</b>${d.toLocaleDateString('en',{month:'short'})}</button>`).join('')}</div><input id="dt" type="date" value="${pick.date}">`}
+ ${loading?empty('⏳','Loading games…'):error?empty('⚠️',esc(error)+'<p><button data-a="retry">Retry</button></p>'):found.length?found.map(g=>card(g,'preview')).join(''):empty('💤','No games on this date.')}`;
 }
 async function search(){
- const l=pick.league;pick.msg='Loading…';found=[];render();
+ const l=pick.league,n=++seq;loading=true;error='';found=[];render();
  try{
+  let list=[];
   if(l==='f1'){
    const d=await api(l,'/scoreboard?dates='+pick.date.slice(0,4));
-   for(const ev of d.events||[])for(const c of ev.competitions){if(['Race','SR','Sprint'].includes(c.type?.abbreviation))found.push(parseEvent(l,ev,c.id))}
-   found=found.filter(g=>new Date(g.date)<=Date.now()+7*864e5).reverse();
-  }else{
-   const d=await api(l,`/scoreboard?limit=200&dates=${pick.date.replaceAll('-','')}`);
-   found=(d.events||[]).map(e=>parseEvent(l,e));
-  }
-  pick.msg=found.length?'':'No games found.';
- }catch(e){pick.msg='Could not load games: '+e.message}
- render();
+   for(const ev of d.events||[])for(const c of ev.competitions){if(['Race','SR','Sprint'].includes(c.type?.abbreviation))list.push(parseEvent(l,ev,c.id))}
+   list=list.filter(g=>new Date(g.date)<=Date.now()+7*864e5).reverse();
+  }else list=((await api(l,`/scoreboard?limit=200&dates=${pick.date.replaceAll('-','')}`)).events||[]).map(e=>parseEvent(l,e));
+  if(n!==seq)return;found=list;
+ }catch(e){if(n!==seq)return;error='Could not load games. Check your connection.'}
+ loading=false;render();
 }
-function vGames(){
- if(openKey)return vDetail(games.find(g=>g.key===openKey));
- return `<h1>My games</h1>${games.length?'':'<p class="mut">Nothing logged yet.</p>'}
- ${games.map(g=>`<div class="card" data-a="open" data-k="${esc(g.key)}"><div class="mut">${g.mode==='live'?'🏟️':'📺'} ${meta(g)}</div>${line(g)}</div>`).join('')}`;
-}
-const table=(head,rows)=>`<div class="card scroll"><table><tr>${head.map(h=>`<th>${esc(h)}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table></div>`;
-function vDetail(g){
- const b=g.box;
- let h=`<button data-a="back">← Back</button><div class="card"><div class="mut">${meta(g)}</div>${line(g)}<div class="mut">${esc(g.venue)}${g.city?', '+esc(g.city):''}${g.attendance?' · '+g.attendance.toLocaleString()+' fans':''}</div></div>`;
- if(!g.done)h+='<p class="mut">Not final yet. The score and box score import when you reopen the app after it ends.</p>';
- if(g.results&&g.done)h+=table(['Driver','Pos'],g.results.map(r=>[r.name,r.pos]));
- if(b){
-  if(b.goals.length)h+=`<div class="card">${b.goals.map(x=>'⚽ '+esc(x)).join('<br>')}</div>`;
-  if(b.team.length===2){const [a,c]=b.team;h+='<h2>Team stats</h2>'+table(['',a.name,c.name],a.stats.map(([k,v])=>[k,v,c.stats.find(x=>x[0]===k)?.[1]]));}
-  for(const p of b.players)h+=`<h2>${esc(p.team)}${p.group&&p.group!=='soccer'?' · '+esc(p.group):''}</h2>`+table(['Player',...p.labels],p.rows.map(r=>[r.name,...r.v]));
+function vLibrary(){
+ const f=folders.find(x=>x.id===folderId);
+ if(f){
+  const list=games.filter(g=>g.folders?.includes(f.id));
+  return `<button data-a="up">← Library</button><h1>📁 ${esc(f.name)}</h1><div class="seg"><button data-a="addto">+ Add games</button><button data-a="rename">Rename</button><button class="danger" data-a="rmfolder">Delete</button></div>
+  ${list.length?list.map(g=>card(g,'open')).join(''):empty('🗂️','This folder is empty. Tap “Add games”.')}`;
  }
- return h+`<p><button data-a="mode">Switch to ${g.mode==='live'?'📺 TV':'🏟️ in person'}</button> <button data-a="refresh">Re-import</button> <button data-a="del">Delete</button></p>`;
+ return `<h1>Library</h1><h2>Folders</h2><div class="folders">${folders.map((f,i)=>`<div class="folder" style="--hue:${(i*67+210)%360}" data-a="folder" data-v="${esc(f.id)}">📁<b>${esc(f.name)}</b><span class="mut">${games.filter(g=>g.folders?.includes(f.id)).length} saved</span></div>`).join('')}<div class="folder" style="--hue:230" data-a="newfolder">＋<b>New folder</b></div></div>
+ <h2>All events</h2><input id="q" type="search" placeholder="Search team, venue, note…" value="${esc(query)}">
+ <div class="strip" style="margin-top:10px">${[['all','All'],['live','🏟️ In person'],['tv','📺 TV']].map(([k,t])=>`<button class="chip ${filter===k?'on':''}" data-a="filter" data-v="${k}">${t}</button>`).join('')}</div><div id="list">${listHTML()}</div>`;
+}
+function listHTML(){
+ const q=query.toLowerCase();
+ const list=games.filter(g=>(filter==='all'||g.mode===filter)&&[g.title,g.home?.name,g.away?.name,g.venue,g.note,LEAGUES[g.league][0]].join(' ').toLowerCase().includes(q));
+ return list.length?list.map(g=>card(g,'open')).join(''):empty('🎟️',games.length?'No matches.':'Nothing logged yet.');
+}
+const table=(head,rows)=>`<div class="scroll"><table><tr>${head.map(h=>`<th>${esc(h)}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table></div>`;
+let tab=0;
+function vDetail(g){
+ const b=g.box,tabs=[];
+ if(g.results&&g.done)tabs.push(['Results',table(['Driver','Pos'],g.results.map(r=>[r.name,r.pos]))]);
+ if(b){
+  let s=b.goals.length?`<p>${b.goals.map(x=>'⚽ '+esc(x)).join('<br>')}</p>`:'';
+  if(b.team.length===2){const [a,c]=b.team;s+=table(['',a.name,c.name],a.stats.map(([k,v])=>[k,v,c.stats.find(x=>x[0]===k)?.[1]]))}
+  if(s)tabs.push(['Summary',s]);
+  for(const t of [...new Set(b.players.map(p=>p.team))])tabs.push([t,b.players.filter(p=>p.team===t).map(p=>`<h2>${esc(p.group==='soccer'?'Players':p.group||'Players')}</h2>`+table(['Player',...p.labels],p.rows.map(r=>[r.name,...r.v]))).join('')]);
+ }
+ const i=Math.min(tab,tabs.length-1);
+ return `<button data-a="up">← Back</button>${card(g,'none')}
+ <div class="mut">${esc([g.venue,g.city,g.attendance?g.attendance.toLocaleString()+' fans':''].filter(Boolean).join(' · '))}</div>
+ ${g.note?`<p>“${esc(g.note)}”</p>`:''}<div class="seg"><button data-a="edit">✏️ Rating, note, folders</button><button data-a="refresh">↻ Re-import</button></div>
+ ${g.done?'':'<p class="mut">The box score imports when you reopen the app after the final.</p>'}
+ ${tabs.length?`<div class="strip">${tabs.map((t,n)=>`<button class="chip ${n===i?'on':''}" data-a="boxtab" data-v="${n}">${esc(t[0])}</button>`).join('')}</div>${tabs[i][1]}`:''}`;
 }
 /* leaderboards: [sport,title,group regex,label,key] */
 const BOARDS=[
@@ -153,30 +180,25 @@ const BOARDS=[
  ['hockey','Goals',/forward|defense|skater/,'G','goals'],['hockey','Assists',/forward|defense|skater/,'A','assists'],['hockey','Saves',/goal/,'SV','saves'],
  ['soccer','Goals',null,'G','totalGoals'],['soccer','Assists',null,'A','goalAssists']];
 const count=a=>Object.entries(a.reduce((m,k)=>(k&&(m[k]=(m[k]||0)+1),m),{})).sort((x,y)=>y[1]-x[1]);
-const board=(title,rows)=>rows.length?`<h2>${esc(title)}</h2>`+table(['',''],rows.slice(0,5)).replace(/<tr><th><\/th><th><\/th><\/tr>/,''):'';
+const bars=(title,rows)=>{if(!rows.length)return'';const max=Math.max(...rows.map(r=>r[1]))||1;return `<h2>${esc(title)}</h2>`+rows.slice(0,5).map(r=>`<div class="bar" style="--w:${r[1]/max*100}%"><span>${esc(r[0])}</span><b>${esc(r[1].toLocaleString())}</b></div>`).join('')};
 function vStats(){
- const p=prefs.get(),done=games.filter(g=>g.done),teamGames=games.filter(g=>g.home);
- const live=games.filter(g=>g.mode==='live');
- let h=`<h1>${esc(p.name||'My')}${p.name?"'s":''} profile</h1>
- <input id="nm" placeholder="Your name" value="${esc(p.name)}">
- <div class="grid">${[['Events',games.length],['In person',live.length],['On TV',games.length-live.length],['Teams',new Set(teamGames.flatMap(g=>[g.league+g.home.id,g.league+g.away.id])).size],['Venues visited',new Set(live.map(g=>g.venue).filter(Boolean)).size],['Races',games.filter(g=>g.league==='f1').length]].map(([a,b])=>`<div class="card"><div class="big">${b}</div><div class="mut">${a}</div></div>`).join('')}</div>`;
- h+=board('By league',count(games.map(g=>LEAGUES[g.league][0])));
- h+=board('Most-watched teams',count(teamGames.flatMap(g=>[g.home.name,g.away.name])));
- h+=board('Venues visited',count(live.map(g=>g.venue)));
- const teams=[...new Set(teamGames.flatMap(g=>[g.home.name,g.away.name]))].sort();
+ const p=prefs.get(),done=games.filter(g=>g.done),tg=games.filter(g=>g.home),live=games.filter(g=>g.mode==='live');
+ const teams=[...new Set(tg.flatMap(g=>[g.home.name,g.away.name]))].sort();
+ let h=`<h1>${p.name?esc(p.name)+'’s':'Your'} stats</h1>
+ <div class="hero"><div class="donut" style="--p:${games.length?live.length/games.length*100:0}"><div>${games.length}</div></div><div><b>events watched</b><div style="color:var(--acc)">● ${live.length} in person</div><div style="color:var(--acc2)">● ${games.length-live.length} on TV</div></div></div>
+ <div class="grid">${[['Teams',teams.length],['Venues',new Set(live.map(g=>g.venue).filter(Boolean)).size],['Races',games.filter(g=>g.league==='f1').length]].map(([a,b])=>`<div class="tile"><b>${b}</b><span class="mut">${a}</span></div>`).join('')}</div>`;
+ h+=bars('By league',count(games.map(g=>LEAGUES[g.league][0])));
+ h+=bars('Most-watched teams',count(tg.flatMap(g=>[g.home.name,g.away.name])));
+ h+=bars('Venues visited',count(live.map(g=>g.venue)));
  if(teams.length){
   h+=`<h2>Record when I watch</h2><select id="fav"><option value="">Pick your team</option>${teams.map(t=>`<option ${t===p.fav?'selected':''}>${esc(t)}</option>`).join('')}</select>`;
-  if(p.fav){
-   const rec=list=>{let w=0,l=0,d=0;for(const g of list){const me=g.home.name===p.fav?g.home:g.away.name===p.fav?g.away:null;if(!me)continue;const op=me===g.home?g.away:g.home;
-    if(me.winner)w++;else if(op.winner)l++;else d++}return `${w}W ${l}L ${d}D`};
-   const d=done.filter(g=>g.home);
-   h+=table(['Where','Record'],[['In person',rec(d.filter(g=>g.mode==='live'))],['On TV',rec(d.filter(g=>g.mode!=='live'))],['Total',rec(d)]]);
-  }
+  if(p.fav){let w=0,l=0,d=0;for(const g of done){if(!g.home)continue;const me=g.home.name===p.fav?g.home:g.away.name===p.fav?g.away:null;if(!me)continue;const op=me===g.home?g.away:g.home;if(me.winner)w++;else if(op.winner)l++;else d++}
+   h+=`<div class="grid">${[['Wins',w],['Losses',l],['Draws',d]].map(([a,b])=>`<div class="tile"><b>${b}</b><span class="mut">${a}</span></div>`).join('')}</div>`}
  }
- const totals={};for(const g of done)if(g.home){const s=sportOf(g.league);totals[s]=(totals[s]||0)+num(g.home.score)+num(g.away.score)}
- const unit={basketball:'Basketball points',football:'NFL points',baseball:'Runs',hockey:'Hockey goals',soccer:'Soccer goals'};
- h+=board('Scoring I witnessed',Object.entries(totals).map(([s,v])=>[unit[s],v]));
- h+=board('F1 race winners seen',count(done.filter(g=>g.results).map(g=>g.results[0]?.name)));
+ const totals={},unit={basketball:'Basketball points',football:'NFL points',baseball:'Runs',hockey:'Hockey goals',soccer:'Soccer goals'};
+ for(const g of done)if(g.home){const u=unit[sportOf(g.league)];totals[u]=(totals[u]||0)+num(g.home.score)+num(g.away.score)}
+ h+=bars('Scoring I witnessed',Object.entries(totals));
+ h+=bars('F1 winners seen',count(done.filter(g=>g.results).map(g=>g.results[0]?.name)));
  for(const [sport,title,re,label,key] of BOARDS){
   const sum={};
   for(const g of done)if(g.box&&sportOf(g.league)===sport)for(const gr of g.box.players){
@@ -184,45 +206,110 @@ function vStats(){
    let i=gr.keys.indexOf(key);if(i<0)i=gr.labels.indexOf(label);if(i<0)continue;
    for(const r of gr.rows){const e=sum[r.id]||(sum[r.id]=[r.name,0]);e[1]+=num(r.v[i])}
   }
-  h+=board(`${sport[0].toUpperCase()+sport.slice(1)}: ${title}`,Object.values(sum).filter(x=>x[1]>0).sort((a,b)=>b[1]-a[1]));
+  h+=bars(`${title} seen (${sport})`,Object.values(sum).filter(x=>x[1]>0).sort((a,b)=>b[1]-a[1]));
  }
- return h+`<h2>Backup</h2><p class="mut">Your log lives only on this phone. Export it now and then.</p><button data-a="export">Export</button> <label class="mut">Restore: <input id="imp" type="file" accept=".json"></label>`;
+ return h+`<h2>Profile and backup</h2><input id="nm" placeholder="Your name" value="${esc(p.name)}"><div class="seg"><button data-a="export">Export backup</button><button data-a="import">Restore</button></div><input id="imp" type="file" accept=".json" hidden>`;
 }
+
+/* ---------- sheets ---------- */
+const openSheet=h=>$('#sheet').innerHTML=`<div class="panel"><div class="grab"></div>${h}</div>`;
+const closeSheet=()=>{$('#sheet').innerHTML='';sheetKey=null};
+function editSheet(k){
+ const g=logged(k);if(!g)return;sheetKey=k;
+ openSheet(`<b>${esc(g.title||g.away.name+' @ '+g.home.name)}</b>
+ <div class="seg">${[['tv','📺 On TV'],['live','🏟️ In person']].map(([v,t])=>`<button class="${g.mode===v?'on':''}" data-a="mode" data-v="${v}">${t}</button>`).join('')}</div>
+ <div class="stars">${[1,2,3,4,5].map(n=>`<button class="${g.rating>=n?'on':''}" data-a="rate" data-v="${n}" aria-label="${n} stars">★</button>`).join('')}</div>
+ <textarea id="note" rows="2" placeholder="Add a memory…">${esc(g.note)}</textarea>
+ <h2>Folders</h2><div class="wrap">${folders.map(f=>`<button class="${g.folders?.includes(f.id)?'on':''}" data-a="infolder" data-v="${esc(f.id)}">📁 ${esc(f.name)}</button>`).join('')}<button data-a="newfolder">+ New</button></div>
+ <button class="primary" data-a="close">Done</button><p style="text-align:center"><button class="danger" data-a="unlog" data-k="${esc(k)}">Unlog this event</button></p>`);
+}
+function pickSheet(){
+ openSheet(`<h2>Tap to add or remove</h2>${games.length?games.map(g=>`<button class="bar" style="width:100%;--w:0" data-a="pickgame" data-k="${esc(g.key)}"><span>${esc(g.title||g.away.name+' @ '+g.home.name)}</span><b>${g.folders?.includes(folderId)?'✓':'+'}</b></button>`).join(''):empty('🎟️','Log a game first.')}<button class="primary" data-a="close">Done</button>`);
+}
+function folderSheet(rename){
+ const f=rename&&folders.find(x=>x.id===folderId);
+ openSheet(`<h2>${f?'Rename folder':'New folder'}</h2><form id="ff" data-id="${f?esc(f.id):''}"><input id="fname" maxlength="40" required placeholder="e.g. Playoffs, Trips with Dad" value="${f?esc(f.name):''}"><p><button class="primary">Save</button></p></form>`);
+ $('#fname').focus();
+}
+let toastTimer,undoFn;
+function toast(msg,undo){undoFn=undo;$('#toast').innerHTML=`<div><span>${esc(msg)}</span>${undo?'<button data-a="undo">Undo</button>':''}</div>`;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').innerHTML='',4500)}
+
 function render(){
- $('#app').innerHTML={add:vAdd,games:vGames,stats:vStats}[view]();
- $('#nav').innerHTML=[['add','➕ Log'],['games','📋 Games'],['stats','📊 Profile']].map(([k,t])=>`<button data-a="tab" data-v="${k}" class="${view===k?'on':''}">${t}</button>`).join('');
+ const g=openKey&&logged(openKey);if(!g)openKey=null;
+ const screen=[view,openKey,folderId].join();
+ const x=['leagues','days'].map(id=>[id,$('#'+id)?.scrollLeft]);
+ $('#app').innerHTML=g?vDetail(g):{find:vFind,library:vLibrary,stats:vStats}[view]();
+ if(screen!==lastScreen){$('#app').className='';void $('#app').offsetWidth;$('#app').className='in';scrollTo(0,0);lastScreen=screen}
+ for(const [id,left] of x){const el=$('#'+id);if(!el)continue;if(left!=null)el.scrollLeft=left;const on=el.querySelector('.on');if(on&&(on.offsetLeft<el.scrollLeft||on.offsetLeft+on.offsetWidth>el.scrollLeft+el.clientWidth))el.scrollLeft=on.offsetLeft-el.clientWidth/2+on.offsetWidth/2}
+ $('#nav').innerHTML=[['find','⚡','Find'],['library','🗂️','Library'],['stats','📊','Stats']].map(([k,i,t])=>`<button data-a="tab" data-v="${k}" class="${view===k?'on':''}"><b>${i}</b>${t}</button>`).join('');
 }
+
+async function logGame(g){
+ if(new Date(g.date)>Date.now()+9e5)return toast("That one hasn't started yet.");
+ g={...g,mode:'tv',fetched:false,folders:[]};await put(g);buzz();render();editSheet(g.key);
+ try{await refresh(g);render()}catch{toast('Logged. Box score will retry later.')}
+}
+async function unlog(k){
+ const g=logged(k);if(!g)return;await del(k);buzz();closeSheet();render();
+ toast('Removed from your log',async()=>{await put(g);render()});
+}
+
 document.addEventListener('click',async e=>{
+ if(e.target.id==='sheet'){closeSheet();return render()}
  const el=e.target.closest('[data-a]');if(!el)return;
- const a=el.dataset.a,cur=games.find(g=>g.key===openKey);
- if(a==='tab'){view=el.dataset.v;openKey=null;render();scrollTo(0,0)}
- else if(a==='search')search();
- else if(a==='log'){
-  const g=found[el.dataset.i];if(games.some(x=>x.key===g.key)){pick.msg='Already logged.';return render()}
-  if(new Date(g.date)>Date.now()+9e5){pick.msg="That one hasn't started yet.";return render()}
-  g.mode=pick.mode;g.fetched=false;await put(g);pick.msg='Saved. Importing box score…';render();
-  try{await refresh(g);pick.msg=g.done?'Saved with box score.':'Saved. Box score will import after the final.'}
-  catch{pick.msg="Saved. Box score didn't load; it will retry next time you open the app."}
-  render();
- }
- else if(a==='open'){openKey=el.dataset.k;render();scrollTo(0,0)}
- else if(a==='back'){openKey=null;render()}
- else if(a==='mode'){cur.mode=cur.mode==='live'?'tv':'live';await put(cur);render()}
- else if(a==='refresh'){el.textContent='Loading…';try{await refresh(cur);render()}catch{el.textContent='Failed, try again'}}
- else if(a==='del'){if(confirm('Delete this entry?')){await del(openKey);openKey=null;render()}}
- else if(a==='export'){const u=URL.createObjectURL(new Blob([JSON.stringify(games)],{type:'application/json'}));const l=document.createElement('a');l.href=u;l.download='fanlog-backup.json';l.click();URL.revokeObjectURL(u)}
+ const a=el.dataset.a,v=el.dataset.v,k=el.dataset.k;
+ const cur=logged(sheetKey);
+ if(a==='tab'){view=v;openKey=folderId=null;render()}
+ else if(a==='league'){pick.league=v;prefs.set({...prefs.get(),league:v});search()}
+ else if(a==='day'){pick.date=v;search()}
+ else if(a==='retry')search();
+ else if(a==='toggle'){if(logged(k))unlog(k);else{const g=found.find(x=>x.key===k);if(g)logGame(g)}}
+ else if(a==='preview'){if(logged(k)){openKey=k;tab=0;render()}else{const g=found.find(x=>x.key===k);if(g)logGame(g)}}
+ else if(a==='open'){openKey=k;tab=0;render()}
+ else if(a==='up'){if(openKey)openKey=null;else folderId=null;render()}
+ else if(a==='boxtab'){tab=+v;render()}
+ else if(a==='edit')editSheet(openKey);
+ else if(a==='close'){closeSheet();render()}
+ else if(a==='unlog')unlog(k);
+ else if(a==='undo'){$('#toast').innerHTML='';await undoFn?.()}
+ else if(a==='mode'&&cur){cur.mode=v;await put(cur);buzz();render();editSheet(cur.key)}
+ else if(a==='rate'&&cur){cur.rating=cur.rating===+v?0:+v;await put(cur);buzz();render();editSheet(cur.key)}
+ else if(a==='infolder'&&cur){const s=new Set(cur.folders);s.has(v)?s.delete(v):s.add(v);cur.folders=[...s];await put(cur);buzz();render();editSheet(cur.key)}
+ else if(a==='folder'){folderId=v;render()}
+ else if(a==='newfolder')folderSheet(false);
+ else if(a==='rename')folderSheet(true);
+ else if(a==='rmfolder'){const f=folders.find(x=>x.id===folderId);if(confirm(`Delete “${f.name}”? Its games stay in your library.`)){await delFolder(f.id);folderId=null;render()}}
+ else if(a==='addto')pickSheet();
+ else if(a==='pickgame'){const g=logged(k),s=new Set(g.folders);s.has(folderId)?s.delete(folderId):s.add(folderId);g.folders=[...s];const y=$('.panel').scrollTop;await put(g);render();pickSheet();$('.panel').scrollTop=y}
+ else if(a==='filter'){filter=v;render()}
+ else if(a==='refresh'){el.textContent='Loading…';try{await refresh(logged(openKey));render()}catch{el.textContent='Failed, retry'}}
+ else if(a==='export'){const u=URL.createObjectURL(new Blob([JSON.stringify({games,folders})],{type:'application/json'}));const l=document.createElement('a');l.href=u;l.download='fanlog-backup.json';l.click();URL.revokeObjectURL(u)}
+ else if(a==='import')$('#imp').click();
+});
+document.addEventListener('submit',async e=>{
+ e.preventDefault();const name=$('#fname').value.trim();if(!name)return;
+ const id=e.target.dataset.id||'f'+Date.now().toString(36),back=sheetKey;
+ await putFolder({id,name});
+ if(back){const g=logged(back);g.folders=[...(g.folders||[]),id];await put(g);render();editSheet(back)}else{closeSheet();folderId=id;render()}
+});
+document.addEventListener('input',async e=>{
+ const t=e.target;
+ if(t.id==='q'){query=t.value;$('#list').innerHTML=listHTML()}
+ else if(t.id==='note'){const g=logged(sheetKey);if(g){g.note=t.value;await req(store('readwrite').put(g))}}
 });
 document.addEventListener('change',async e=>{
  const t=e.target;
- if(t.id==='lg'){pick.league=t.value;found=[];pick.msg='';prefs.set({...prefs.get(),league:t.value});render()}
- else if(t.id==='dt')pick.date=t.value||today();
- else if(t.id==='yr')pick.date=t.value+'-01-01';
- else if(t.id==='md')pick.mode=t.value;
+ if(t.id==='dt'){pick.date=t.value||iso(new Date());search()}
+ else if(t.id==='yr'){pick.date=t.value+'-01-01';search()}
  else if(t.id==='nm'){prefs.set({...prefs.get(),name:t.value});render()}
  else if(t.id==='fav'){prefs.set({...prefs.get(),fav:t.value});render()}
- else if(t.id==='imp'){try{for(const g of JSON.parse(await t.files[0].text()))if(g.key&&LEAGUES[g.league]&&g.date)await req(store('readwrite').put(g));await load();render()}catch{alert('Not a valid backup file.')}}
+ else if(t.id==='imp'){try{
+   const d=JSON.parse(await t.files[0].text());
+   for(const f of d.folders||[])if(f.id&&f.name)await req(store('readwrite','folders').put(f));
+   for(const g of Array.isArray(d)?d:d.games)if(g.key&&LEAGUES[g.league]&&g.date)await req(store('readwrite').put(g));
+   await load();render();toast('Backup restored')}catch{toast('Not a valid backup file.')}}
 });
-(async()=>{await openDB();await load();render();syncPending();
+(async()=>{await openDB();await load();search();syncPending();
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncPending()});
  navigator.storage?.persist?.();
  if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
